@@ -70,4 +70,43 @@ class MokioMindConfig(PretrainedConfig):
             if self.inference_rope_scaling
             else None
         )
+import torch
+import torch.nn as nn
 
+#继承nn.module类
+class RMSNorm(nn.Module):
+#__init__初始化
+    def __init__(self, dim:int,eps=1e-6):
+        super(RMSNorm, self).__init__()
+        self.dim = dim
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+#_norm
+    def _norm(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+#forward
+    def forward(self, x):
+        return self.weight * self._norm(x.float()).type_as(x) 
+ 
+def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), theta: float = 1e6):
+ 
+    # 计算所有维度位置的频率
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+    # 不同位置的q,k向量乘不同的m，这里生成0,1,2,...,end-1
+    t = torch.arange(end, device=freqs.device)
+    # 外积得到(end, dim/2) 第i行对应适用于token位置i的q，k
+    freqs = torch.outer(t, freqs).float()
+    # 计算cos和sin，并拼接成(end, dim)
+    freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1)
+    freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1)
+    return freqs_cos, freqs_sin
+ 
+ 
+def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    def rotate_half(x):
+        return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
+ 
+    q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))
+    k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))
+    return q_embed, k_embed
