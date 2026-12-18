@@ -74,6 +74,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import PreTrainedModel, GenerationMixin
+from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 
 #继承nn.module类
 class RMSNorm(nn.Module):
@@ -219,3 +221,129 @@ class Attention(nn.Module):
         output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
         output = self.resid_dropout(self.o_proj(output))
         return output, past_kv
+
+
+# ==================== FeedForward（SwiGLU） ====================
+class FeedForward(nn.Module):
+    def __init__(self, config: MokioMindConfig):
+        super().__init__()
+        # 1. 算中间维度：Config 里没给就按 LLaMA 的 8/3 倍算，再向上取到 64 的倍数
+        if config.intermediate_size is None:
+            intermediate_size = int(config.hidden_size * 8 / 3)                  # 512*8/3 → 1365
+            config.intermediate_size = 64 * ((intermediate_size + 64 - 1) // 64)  # → 1408
+        # 2. 三个线性层
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)  # 512 → 1408，"开关"路
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)    # 512 → 1408，"内容"路
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)  # 1408 → 512，缩回来
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x):
+        # x: (bsz, seq_len, 512)
+        # down( SiLU(gate(x)) * up(x) )，* 是逐元素相乘
+        return self.dropout(self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x)))
+
+
+# ==================== MiniMindBlock：一层 Transformer ====================
+class MokioMindBlock(nn.Module):
+    def __init__(self, layer_id: int, config: MokioMindConfig):
+        super().__init__()
+        self.layer_id = layer_id                                                            # 第几层（0~7）
+        self.self_attn = Attention(config)                                                  # 交流
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)          # Attention 前的 Norm
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps) # FFN 前的 Norm
+        self.mlp = FeedForward(config)                                                      # 消化（MoE 暂不实现）
+
+    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+        residual = hidden_states                                   # 存一份原输入，做残差
+        hidden_states, present_key_value = self.self_attn(         # Norm → Attention
+            self.input_layernorm(hidden_states), position_embeddings,
+            past_key_value, use_cache, attention_mask
+        )
+        hidden_states = hidden_states + residual                   # 残差
+        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))  # Norm → FFN → 残差
+        return hidden_states, present_key_value
+
+
+# ==================== MokioMindModel：模型主体 ====================
+# 作用：把 Embedding + 8 层 Block + 最后的 Norm 串成一条流水线
+#   input_ids (bsz, seq) → Embedding → Block×8 → RMSNorm → (bsz, seq, 512)
+# 分工：Block 管"一层里面"的事；Model 管"层与层之间"和"所有层都要用"的事
+#   - 头：Embedding，把 token 编号变成 512 维向量
+#   - 中间：数据依次穿过 8 层 Block（核心）
+#   - 尾：最后再做一次 RMSNorm，让输出数值稳定
+#   - 公共准备：RoPE 的 cos/sin 算一次、切一次，8 层共用；KV Cache 分发给每层，再收集回来
+# 注意：输出还只是每个位置的 512 维向量，变成"对 6400 个词的打分"和算 loss 是 CausalLM 的工作
+class MokioMindModel(nn.Module):
+    def __init__(self, config: MokioMindConfig):
+        super().__init__()
+        self.config = config
+        self.vocab_size, self.num_hidden_layers = config.vocab_size, config.num_hidden_layers
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)             # 查表：编号 → 512 维向量
+        self.dropout = nn.Dropout(config.dropout)
+        self.layers = nn.ModuleList([MokioMindBlock(l, config) for l in range(self.num_hidden_layers)])  # 8 层
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)                    # 最后的 Norm
+        # RoPE 的 cos/sin：所有位置提前算好一次，8 层共用
+        head_dim = config.hidden_size // config.num_attention_heads
+        freqs_cos, freqs_sin = precompute_freqs_cis(dim=head_dim, end=config.max_position_embeddings, theta=config.rope_theta)
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+
+    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, **kwargs):
+        batch_size, seq_length = input_ids.shape
+        past_key_values = past_key_values or [None] * len(self.layers)              # 没有缓存就每层放一个 None
+        start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0  # 已经处理过几个 token
+
+        hidden_states = self.dropout(self.embed_tokens(input_ids))                  # (bsz, seq) → (bsz, seq, 512)
+
+        # 切出当前这几个位置的 cos/sin
+        position_embeddings = (
+            self.freqs_cos[start_pos:start_pos + seq_length],
+            self.freqs_sin[start_pos:start_pos + seq_length],
+        )
+
+        presents = []                                                                # 收集每层新的 KV Cache
+        for layer, past_key_value in zip(self.layers, past_key_values):
+            hidden_states, present = layer(
+                hidden_states,
+                position_embeddings,
+                past_key_value=past_key_value,
+                use_cache=use_cache,
+                attention_mask=attention_mask,
+            )
+            presents.append(present)
+
+        hidden_states = self.norm(hidden_states)
+        aux_loss = hidden_states.new_zeros(1).squeeze()    # MoE 的辅助损失，没用 MoE 就是 0（给训练脚本留接口）
+        return hidden_states, presents, aux_loss
+
+
+# ==================== MokioMindForCausalLM：完整语言模型 ====================
+# 作用：模型主体 + 输出头（lm_head），把每个位置的 512 维向量变成"对 6400 个词的打分"，并算 loss
+#   input_ids (bsz, seq) → MokioMindModel → (bsz, seq, 512) → lm_head → logits (bsz, seq, 6400)
+#   训练时传入 labels：logits 和 labels 错开一位，算交叉熵（预测下一个 token）
+# 继承 PreTrainedModel + GenerationMixin：可以用 HF 的 save_pretrained / from_pretrained / generate
+class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
+    config_class = MokioMindConfig
+    _tied_weights_keys = ["lm_head.weight"]
+
+    def __init__(self, config: MokioMindConfig = None):
+        self.config = config or MokioMindConfig()
+        super().__init__(self.config)
+        self.model = MokioMindModel(self.config)                                             # 主体
+        self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)  # 输出头：512 → 6400
+        self.model.embed_tokens.weight = self.lm_head.weight                                 # 权重共享：Embedding 和 lm_head 用同一个矩阵
+        self.post_init()                                                                     # HF 的初始化收尾
+
+    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, **kwargs):
+        # 1. 主体：(bsz, seq) → (bsz, seq, 512)
+        hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, **kwargs)
+        # 2. 输出头：(bsz, seq, 512) → (bsz, seq, 6400)
+        #    logits_to_keep=0 表示所有位置都算；生成时只需要最后一个位置，可以设成 1 省计算
+        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
+        # 3. loss：位置 i 的输出去预测第 i+1 个 token，所以错开一位
+        loss = None
+        if labels is not None:
+            x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()      # x 去掉最后一个位置，y 去掉第一个
+            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)  # label 为 -100 的位置不算
+        return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
