@@ -321,6 +321,9 @@ class MokioMindModel(nn.Module):
 # 作用：模型主体 + 输出头（lm_head），把每个位置的 512 维向量变成"对 6400 个词的打分"，并算 loss
 #   input_ids (bsz, seq) → MokioMindModel → (bsz, seq, 512) → lm_head → logits (bsz, seq, 6400)
 #   训练时传入 labels：logits 和 labels 错开一位，算交叉熵（预测下一个 token）
+# 输入输出：
+#   训练：input_ids + labels → loss    （拿去反向传播）
+#   推理：input_ids          → logits  （取最后一个位置，选下一个字）
 # 继承 PreTrainedModel + GenerationMixin：可以用 HF 的 save_pretrained / from_pretrained / generate
 class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = MokioMindConfig
@@ -347,3 +350,59 @@ class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
             x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()      # x 去掉最后一个位置，y 去掉第一个
             loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)  # label 为 -100 的位置不算
         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
+
+    # ==================== generate：一个字一个字地生成 ====================
+    # 作用：给一段开头（prompt），循环"预测下一个字 → 接到后面"，直到遇到结束符 eos 或达到最大长度
+    # 每一轮：forward 得到最后一个位置的 6400 个分数 → temperature / top-k / top-p 调整 → 按概率抽一个字
+    # 用 KV Cache 加速：第一轮输入整个 prompt（prefill），之后每轮只输入新生成的 1 个字（decode）
+    @torch.inference_mode()   # 推理模式：不算梯度，更快更省内存
+    def generate(self, inputs=None, attention_mask=None, max_new_tokens=8192, temperature=0.85, top_p=0.85, top_k=50,
+                 eos_token_id=2, streamer=None, use_cache=True, num_return_sequences=1, do_sample=True, repetition_penalty=1.0, **kwargs):
+        input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
+        attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
+        past_key_values = kwargs.pop("past_key_values", None)
+        finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)  # 每条是否已经结束
+        if streamer: streamer.put(input_ids.cpu())
+
+        for _ in range(max_new_tokens):
+            # 1. 前向：有缓存时只输入还没处理过的新 token
+            past_len = past_key_values[0][0].shape[1] if past_key_values else 0
+            outputs = self.forward(input_ids[:, past_len:], attention_mask, past_key_values, use_cache=use_cache, **kwargs)
+            attention_mask = torch.cat([attention_mask, attention_mask.new_ones(attention_mask.shape[0], 1)], -1) if attention_mask is not None else None
+
+            # 2. 只取最后一个位置的分数 (bsz, 6400)，除以 temperature
+            logits = outputs.logits[:, -1] / temperature if do_sample else outputs.logits[:, -1]
+
+            # 3. 重复惩罚：已经出现过的字，分数打折，减少复读
+            if repetition_penalty != 1.0:
+                for i in range(input_ids.shape[0]):
+                    seen = torch.unique(input_ids[i]); score = logits[i, seen]
+                    logits[i, seen] = torch.where(score > 0, score / repetition_penalty, score * repetition_penalty)
+
+            # 4. top-k：只保留分数最高的 k 个字，其余设成 -inf
+            if do_sample and top_k > 0:
+                logits[logits < torch.topk(logits, top_k)[0][..., -1, None]] = -float('inf')
+
+            # 5. top-p：按概率从高到低累加，超过 p 之后的字都去掉
+            if do_sample and top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                mask = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                logits[mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))] = -float('inf')
+
+            # 6. 选下一个字：采样（按概率抽）或贪心（直接取最大）
+            next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1) if do_sample else torch.argmax(logits, dim=-1, keepdim=True)
+            if eos_token_id is not None:   # 已经结束的那条，后面一直补 eos
+                next_token = torch.where(finished.unsqueeze(-1), next_token.new_full((next_token.shape[0], 1), eos_token_id), next_token)
+
+            # 7. 接到后面，更新缓存
+            input_ids = torch.cat([input_ids, next_token], dim=-1)
+            past_key_values = outputs.past_key_values if use_cache else None
+            if streamer: streamer.put(next_token.cpu())
+
+            # 8. 所有条都遇到 eos 就停
+            if eos_token_id is not None:
+                finished |= next_token.squeeze(-1).eq(eos_token_id)
+                if finished.all(): break
+
+        if streamer: streamer.end()
+        return input_ids
