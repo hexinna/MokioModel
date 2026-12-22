@@ -17,6 +17,7 @@ from trainer.trainer_utils import get_device
 parser = argparse.ArgumentParser()
 parser.add_argument("--weight", default="full_sft")        # 用哪个权重：pretrain 或 full_sft
 parser.add_argument("--lora", default="")                  # 要不要加 LoRA，比如 lora_medical（空 = 不加）
+parser.add_argument("--rank", type=int, default=16)        # LoRA 的 r，必须和训练时（train_lora.py 默认 16）一样
 parser.add_argument("--max_new_tokens", type=int, default=512)   # 最多生成几个 token
 parser.add_argument("--temperature", type=float, default=0.85)   # 越大越随机
 parser.add_argument("--top_p", type=float, default=0.85)
@@ -30,7 +31,7 @@ config = MokioMindConfig()
 model = MokioMindForCausalLM(config)
 model.load_state_dict(torch.load(f"./out/{args.weight}_{config.hidden_size}.pth", map_location="cpu"))
 if args.lora:                                               # 加 LoRA：先挂上 A、B，再把训练好的 A、B 读进来
-    apply_lora(model)
+    apply_lora(model, rank=args.rank)
     load_lora(model, f"./out/{args.lora}_{config.hidden_size}.pth")
 model = model.to(device).eval()                             # eval()：推理模式（不训练）
 print(f"已加载 {args.weight}" + (f" + {args.lora}" if args.lora else "") + f"，设备 {device}。输入 exit 退出\n")
